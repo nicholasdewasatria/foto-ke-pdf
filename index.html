@@ -245,7 +245,7 @@ footer{display:flex;gap:16px;align-items:center;height:28px;padding:0 12px;backg
         <p class="dOnly">Seret foto ke sini, tempel dengan <kbd>Ctrl</kbd>+<kbd>V</kbd>, atau pilih dari komputer. Satu foto jadi satu halaman.</p>
         <p class="mOnly" style="display:none">Pilih foto dari galeri atau langsung foto dokumennya dengan kamera. Satu foto jadi satu halaman.</p>
         <div class="row2"><button class="btn primary" id="bAdd2">Pilih foto</button> <button class="btn mOnly" id="bCam">Ambil dengan kamera</button></div>
-        <p class="note" style="margin-top:14px">JPG, PNG, WebP · semua diproses di komputer ini, tidak ada yang diunggah</p>
+        <p class="note" style="margin-top:14px">Lembar dokumen di foto dideteksi, dipotong dari latarnya, dan diluruskan otomatis.<br>JPG, PNG, WebP · semua diproses di perangkat ini, tidak ada yang diunggah</p>
       </div>
       <div id="stage" hidden><canvas id="view" width="10" height="10"></canvas><canvas id="ov" width="10" height="10"></canvas><textarea id="ted" hidden spellcheck="false"></textarea></div>
     </div>
@@ -334,7 +334,7 @@ const ZADJ = { bri: 0, con: 0, sat: 0, warm: 0, sharp: 0 };
 const S = {
   pages: [], cur: -1, tool: 'select', mode: 'edit', zoom: 'fit', zf: 1, sel: -1, editing: -1, tab: 'adj',
   assets: {}, sigs: [], rmWhite: true, cropSel: null, cropRatio: 'free', quadSel: null, modeSnap: null, slideSnap: null,
-  settings: { paper: 'a4', orient: 'auto', margin: 10, qual: '2400|0.88', pnum: 'none', wm: '', wmOp: 15 },
+  settings: { paper: 'a4', orient: 'auto', margin: 10, qual: '2400|0.88', pnum: 'none', wm: '', wmOp: 15, auto: 'scan' },
   tp: {
     pen: { color: '#E5534B', w: 0.004, op: 1 }, hl: { color: '#FFE14D', w: 0.022, op: 0.45 },
     line: { color: '#E5534B', w: 0.004, op: 1 }, arrow: { color: '#E5534B', w: 0.004, op: 1 },
@@ -477,36 +477,188 @@ function warp(src, quad) {
   }
   const cv = mk(w, h); ctx(cv).putImageData(out, 0, 0); return cv;
 }
-function detectQuad(p) {
-  const a = stageA(p, 420), W = a.width, H = a.height, d = ctx(a).getImageData(0, 0, W, H).data, N = W * H;
-  const L = new Uint8Array(N), hist = new Uint32Array(256);
-  for (let i = 0; i < N; i++) { const l = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8; L[i] = l; hist[l]++; }
+/* ---------- deteksi dokumen otomatis ----------
+   3 cara membuat "topeng" kertas, lalu dipilih yang bentuknya paling mirip lembar kertas:
+   1) kertas lebih terang dari latar (Otsu kecerahan)
+   2) warna beda dari latar (latar ditaksir dari pinggir foto)
+   3) garis tepi tertutup (area yang tidak bisa dicapai dari pinggir foto tanpa melewati garis)
+   Topeng -> komponen terbesar -> isi lubang -> convex hull -> segi-4 terbesar -> sisi diluruskan (fit garis). */
+const DQ = { max: 520 };
+function otsu(hist, total) {
   let sum = 0; for (let v = 0; v < 256; v++) sum += v * hist[v];
-  let sB = 0, wB = 0, best = 0, t = 128;
-  for (let v = 0; v < 256; v++) { wB += hist[v]; if (!wB) continue; const wF = N - wB; if (!wF) break; sB += v * hist[v]; const mB = sB / wB, mF = (sum - sB) / wF, bv = wB * wF * (mB - mF) ** 2; if (bv > best) { best = bv; t = v; } }
-  const lab = new Int32Array(N), Q = new Int32Array(N); let id = 0, bestId = 0, bestN = 0;
+  let sB = 0, wB = 0, best = -1, t = 128;
+  for (let v = 0; v < 256; v++) { wB += hist[v]; if (!wB) continue; const wF = total - wB; if (!wF) break; sB += v * hist[v]; const mB = sB / wB, mF = (sum - sB) / wF, bv = wB * wF * (mB - mF) ** 2; if (bv > best) { best = bv; t = v; } }
+  return t;
+}
+function boxBlur(src, W, H, r) {
+  const tmp = new Float32Array(W * H), out = new Float32Array(W * H), n = 2 * r + 1;
+  for (let y = 0; y < H; y++) { let s = 0; const o = y * W; for (let x = -r; x <= r; x++) s += src[o + clamp(x, 0, W - 1)]; for (let x = 0; x < W; x++) { tmp[o + x] = s / n; s += src[o + Math.min(W - 1, x + r + 1)] - src[o + Math.max(0, x - r)]; } }
+  for (let x = 0; x < W; x++) { let s = 0; for (let y = -r; y <= r; y++) s += tmp[clamp(y, 0, H - 1) * W + x]; for (let y = 0; y < H; y++) { out[y * W + x] = s / n; s += tmp[Math.min(H - 1, y + r + 1) * W + x] - tmp[Math.max(0, y - r) * W + x]; } }
+  return out;
+}
+function morph(m, W, H, r, grow) {
+  // dilasi (grow) / erosi kotak radius r, dipisah horizontal + vertikal
+  const a = new Uint8Array(W * H), b = new Uint8Array(W * H), want = grow ? 1 : 0;
+  for (let y = 0; y < H; y++) { const o = y * W; let last = -1e9; for (let x = 0; x < W; x++) { if (m[o + x] === want) last = x; a[o + x] = x - last <= r ? want : 1 - want; } last = 1e9; for (let x = W - 1; x >= 0; x--) { if (m[o + x] === want) last = x; if (last - x <= r) a[o + x] = want; } }
+  for (let x = 0; x < W; x++) { let last = -1e9; for (let y = 0; y < H; y++) { if (a[y * W + x] === want) last = y; b[y * W + x] = y - last <= r ? want : 1 - want; } last = 1e9; for (let y = H - 1; y >= 0; y--) { if (a[y * W + x] === want) last = y; if (last - y <= r) b[y * W + x] = want; } }
+  return b;
+}
+function floodFromBorder(pass, W, H) {
+  // tandai piksel "pass" yang tersambung ke pinggir gambar
+  const N = W * H, seen = new Uint8Array(N), Q = new Int32Array(N); let qt = 0, qh = 0;
+  const push = (k) => { if (pass[k] && !seen[k]) { seen[k] = 1; Q[qt++] = k; } };
+  for (let x = 0; x < W; x++) { push(x); push((H - 1) * W + x); }
+  for (let y = 0; y < H; y++) { push(y * W); push(y * W + W - 1); }
+  while (qh < qt) { const k = Q[qh++], x = k % W; if (x > 0) push(k - 1); if (x < W - 1) push(k + 1); if (k >= W) push(k - W); if (k < N - W) push(k + W); }
+  return seen;
+}
+function largestBlob(m, W, H) {
+  const N = W * H, lab = new Int32Array(N), Q = new Int32Array(N); let id = 0, bestId = 0, bestN = 0;
   for (let s = 0; s < N; s++) {
-    if (L[s] <= t || lab[s]) continue;
-    id++; let qh = 0, qt = 0; Q[qt++] = s; lab[s] = id; let n = 0;
+    if (!m[s] || lab[s]) continue;
+    id++; let qh = 0, qt = 0, n = 0; Q[qt++] = s; lab[s] = id;
     while (qh < qt) {
       const k = Q[qh++]; n++; const x = k % W;
-      if (x > 0 && !lab[k - 1] && L[k - 1] > t) { lab[k - 1] = id; Q[qt++] = k - 1; }
-      if (x < W - 1 && !lab[k + 1] && L[k + 1] > t) { lab[k + 1] = id; Q[qt++] = k + 1; }
-      if (k >= W && !lab[k - W] && L[k - W] > t) { lab[k - W] = id; Q[qt++] = k - W; }
-      if (k < N - W && !lab[k + W] && L[k + W] > t) { lab[k + W] = id; Q[qt++] = k + W; }
+      if (x > 0 && m[k - 1] && !lab[k - 1]) { lab[k - 1] = id; Q[qt++] = k - 1; }
+      if (x < W - 1 && m[k + 1] && !lab[k + 1]) { lab[k + 1] = id; Q[qt++] = k + 1; }
+      if (k >= W && m[k - W] && !lab[k - W]) { lab[k - W] = id; Q[qt++] = k - W; }
+      if (k < N - W && m[k + W] && !lab[k + W]) { lab[k + W] = id; Q[qt++] = k + W; }
     }
     if (n > bestN) { bestN = n; bestId = id; }
   }
-  if (bestN < N * 0.12) return null;
-  let tl = [0, 0, Infinity], tr = [0, 0, -Infinity], br = [0, 0, -Infinity], bl = [0, 0, Infinity];
-  for (let k = 0; k < N; k++) {
-    if (lab[k] !== bestId) continue;
-    const x = k % W, y = (k / W) | 0, s1 = x + y, s2 = x - y;
-    if (s1 < tl[2]) tl = [x, y, s1]; if (s1 > br[2]) br = [x, y, s1];
-    if (s2 > tr[2]) tr = [x, y, s2]; if (s2 < bl[2]) bl = [x, y, s2];
-  }
-  return [tl, tr, br, bl].map(([x, y]) => [(x + 0.5) / W, (y + 0.5) / H]);
+  const out = new Uint8Array(N); if (!bestN) return out;
+  for (let k = 0; k < N; k++) if (lab[k] === bestId) out[k] = 1;
+  // isi lubang (tulisan, foto di dalam kertas)
+  const inv = new Uint8Array(N); for (let k = 0; k < N; k++) inv[k] = 1 - out[k];
+  const outside = floodFromBorder(inv, W, H);
+  for (let k = 0; k < N; k++) if (!outside[k]) out[k] = 1;
+  return out;
 }
+function hull(pts) {
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]), lo = [], up = [];
+  for (const p of pts) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (up.length >= 2 && cr(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+  lo.pop(); up.pop(); return lo.concat(up);
+}
+const polyArea = (P) => { let s = 0; for (let i = 0; i < P.length; i++) { const a = P[i], b = P[(i + 1) % P.length]; s += a[0] * b[1] - b[0] * a[1]; } return Math.abs(s) / 2; };
+function bestQuad(H0) {
+  // kurangi titik hull (Visvalingam) lalu cari 4 titik dengan luas terbesar
+  let P = H0.slice();
+  const tri = (a, b, c) => Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]));
+  while (P.length > 14) { let mi = 0, mv = Infinity; for (let i = 0; i < P.length; i++) { const v = tri(P[(i - 1 + P.length) % P.length], P[i], P[(i + 1) % P.length]); if (v < mv) { mv = v; mi = i; } } P.splice(mi, 1); }
+  if (P.length < 4) return null;
+  let best = null, ba = -1; const n = P.length;
+  for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) for (let c = b + 1; c < n; c++) for (let d = c + 1; d < n; d++) { const q = [P[a], P[b], P[c], P[d]], ar = polyArea(q); if (ar > ba) { ba = ar; best = q; } }
+  return best;
+}
+function orderQuad(q) {
+  // urutkan: kiri-atas, kanan-atas, kanan-bawah, kiri-bawah
+  const cx = q.reduce((s, p) => s + p[0], 0) / 4, cy = q.reduce((s, p) => s + p[1], 0) / 4;
+  const r = q.slice().sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
+  let k = 0, m = Infinity; r.forEach((p, i) => { if (p[0] + p[1] < m) { m = p[0] + p[1]; k = i; } });
+  return [0, 1, 2, 3].map((i) => r[(k + i) % 4]);
+}
+function refineQuad(q, edge, W, H) {
+  // luruskan tiap sisi: fit garis ke piksel tepi topeng di dekat sisi itu, lalu potongkan garis-garisnya
+  const diag = Math.hypot(W, H), tol = diag * 0.015, lines = [];
+  for (let i = 0; i < 4; i++) {
+    const A = q[i], B = q[(i + 1) % 4], dx = B[0] - A[0], dy = B[1] - A[1], len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len;
+    let n = 0, mx = 0, my = 0; const sel = [];
+    for (const p of edge) {
+      const rx = p[0] - A[0], ry = p[1] - A[1], t = (rx * ux + ry * uy) / len, dist = Math.abs(rx * uy - ry * ux);
+      if (t > 0.12 && t < 0.88 && dist < tol) { sel.push(p); mx += p[0]; my += p[1]; n++; }
+    }
+    if (n < len * 0.25) { lines.push([A, [ux, uy]]); continue; }
+    mx /= n; my /= n; let sxx = 0, sxy = 0, syy = 0;
+    for (const p of sel) { const a = p[0] - mx, b = p[1] - my; sxx += a * a; sxy += a * b; syy += b * b; }
+    const th = 0.5 * Math.atan2(2 * sxy, sxx - syy); lines.push([[mx, my], [Math.cos(th), Math.sin(th)]]);
+  }
+  const out = [];
+  for (let i = 0; i < 4; i++) {
+    const [P1, d1] = lines[(i + 3) % 4], [P2, d2] = lines[i], den = d1[0] * d2[1] - d1[1] * d2[0];
+    if (Math.abs(den) < 1e-6) return q;
+    const t = ((P2[0] - P1[0]) * d2[1] - (P2[1] - P1[1]) * d2[0]) / den, X = [P1[0] + d1[0] * t, P1[1] + d1[1] * t];
+    if (Math.hypot(X[0] - q[i][0], X[1] - q[i][1]) > diag * 0.06) return q;
+    out.push([clamp(X[0], 0, W), clamp(X[1], 0, H)]);
+  }
+  return out;
+}
+function quadFromMask(m, W, H) {
+  const N = W * H; let area = 0; for (let k = 0; k < N; k++) area += m[k];
+  if (area < N * 0.08) return null;
+  const edge = [];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const k = y * W + x; if (!m[k]) continue;
+    if (x === 0 || y === 0 || x === W - 1 || y === H - 1 || !m[k - 1] || !m[k + 1] || !m[k - W] || !m[k + W]) edge.push([x + 0.5, y + 0.5]);
+  }
+  if (edge.length < 20) return null;
+  const hq = bestQuad(hull(edge.slice())); if (!hq) return null;
+  const q = refineQuad(orderQuad(hq), edge, W, H), qa = polyArea(q);
+  if (qa < N * 0.08) return null;
+  // nilai: seberapa "kotak kertas" bentuknya
+  const fill = Math.min(area, qa) / Math.max(area, qa);
+  let ang = 1;
+  for (let i = 0; i < 4; i++) {
+    const a = q[(i + 3) % 4], b = q[i], c = q[(i + 1) % 4], v1 = [a[0] - b[0], a[1] - b[1]], v2 = [c[0] - b[0], c[1] - b[1]];
+    const deg = Math.acos(clamp((v1[0] * v2[0] + v1[1] * v2[1]) / (Math.hypot(...v1) * Math.hypot(...v2) || 1), -1, 1)) * 180 / Math.PI;
+    if (deg < 50 || deg > 130) ang = 0; else if (deg < 65 || deg > 115) ang = Math.min(ang, 0.85);
+  }
+  const S0 = (i) => Math.hypot(q[(i + 1) % 4][0] - q[i][0], q[(i + 1) % 4][1] - q[i][1]);
+  const side = Math.min(S0(0), S0(2)) / Math.max(S0(0), S0(2)) > 0.5 && Math.min(S0(1), S0(3)) / Math.max(S0(1), S0(3)) > 0.5;
+  const onB = q.filter(([x, y]) => x < W * 0.012 || y < H * 0.012 || x > W * 0.988 || y > H * 0.988).length;
+  const frac = qa / N;
+  let score = fill * ang * (side ? 1 : 0) - onB * 0.06 - (frac > 0.9 ? (frac - 0.9) * 2 : 0);
+  return { q, score, fill, frac };
+}
+function detectDoc(p) {
+  const a = stageA(p, DQ.max), W = a.width, H = a.height, d = ctx(a).getImageData(0, 0, W, H).data, N = W * H;
+  const L0 = new Float32Array(N), A0 = new Float32Array(N), B0 = new Float32Array(N);
+  for (let i = 0; i < N; i++) { const r = d[i * 4], g = d[i * 4 + 1], b = d[i * 4 + 2]; L0[i] = 0.299 * r + 0.587 * g + 0.114 * b; A0[i] = r - g; B0[i] = (r + g) / 2 - b; }
+  const rad = Math.max(1, Math.round(Math.max(W, H) / 260));
+  const L = boxBlur(L0, W, H, rad), CA = boxBlur(A0, W, H, rad), CB = boxBlur(B0, W, H, rad);
+  const masks = [], close = (m) => morph(morph(m, W, H, 2, true), W, H, 2, false);
+  // 1) kecerahan
+  { const h = new Uint32Array(256); for (let i = 0; i < N; i++) h[L[i] | 0]++; const t = otsu(h, N), m = new Uint8Array(N); for (let i = 0; i < N; i++) m[i] = L[i] > t ? 1 : 0; masks.push(['terang', m]); }
+  // 2) beda warna dengan latar (median pinggir foto)
+  {
+    const bw = Math.max(2, Math.round(Math.min(W, H) * 0.03)), sl = [], sa = [], sb = [];
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { if (x >= bw && y >= bw && x < W - bw && y < H - bw) continue; if ((x + y) % 3) continue; const k = y * W + x; sl.push(L[k]); sa.push(CA[k]); sb.push(CB[k]); }
+    const med = (v) => (v.sort((x, y) => x - y), v[v.length >> 1]), ml = med(sl), ma = med(sa), mb = med(sb);
+    const D = new Float32Array(N), h = new Uint32Array(256);
+    for (let i = 0; i < N; i++) { const v = Math.min(255, Math.abs(L[i] - ml) + 1.4 * Math.abs(CA[i] - ma) + 1.4 * Math.abs(CB[i] - mb)); D[i] = v; h[v | 0]++; }
+    const t = Math.max(22, otsu(h, N)), m = new Uint8Array(N); for (let i = 0; i < N; i++) m[i] = D[i] > t ? 1 : 0; masks.push(['warna', m]);
+    // varian tanpa bayangan: lebih gelap dari latar tapi warnanya sama = bayangan, anggap latar
+    const m2 = new Uint8Array(N);
+    for (let i = 0; i < N; i++) m2[i] = m[i] && !(L[i] < ml && 1.4 * (Math.abs(CA[i] - ma) + Math.abs(CB[i] - mb)) < t * 0.6) ? 1 : 0;
+    masks.push(['warna-bayangan', m2]);
+  }
+  // 3) garis tepi
+  {
+    const G = new Float32Array(N), h = new Uint32Array(256);
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const k = y * W + x, gx = L[k - W + 1] + 2 * L[k + 1] + L[k + W + 1] - L[k - W - 1] - 2 * L[k - 1] - L[k + W - 1], gy = L[k + W - 1] + 2 * L[k + W] + L[k + W + 1] - L[k - W - 1] - 2 * L[k - W] - L[k - W + 1];
+      const v = Math.min(255, Math.hypot(gx, gy) / 2); G[k] = v; h[v | 0]++;
+    }
+    let acc = 0, t = 255; for (let v = 255; v >= 0; v--) { acc += h[v]; if (acc > N * 0.1) { t = v; break; } }
+    t = Math.max(10, t);
+    const e = new Uint8Array(N); for (let i = 0; i < N; i++) e[i] = G[i] > t ? 1 : 0;
+    const ed = morph(e, W, H, 1, true), pass = new Uint8Array(N); for (let i = 0; i < N; i++) pass[i] = 1 - ed[i];
+    const out = floodFromBorder(pass, W, H), m = new Uint8Array(N); for (let i = 0; i < N; i++) m[i] = out[i] ? 0 : 1;
+    masks.push(['tepi', morph(m, W, H, 1, false)]);
+  }
+  const cands = [];
+  for (const [name, m] of masks) { const r = quadFromMask(largestBlob(close(m), W, H), W, H); if (r) cands.push({ ...r, how: name }); }
+  // skor tertinggi; kalau beberapa hampir sama bagusnya, ambil yang paling rapat (tanpa bayangan/sisa latar)
+  const top = Math.max(-1, ...cands.map((c) => c.score));
+  const best = cands.filter((c) => c.score >= top - 0.015).sort((a, b) => a.frac - b.frac)[0] || null;
+  if (DQ.debug) DQ.last = best && { how: best.how, score: +best.score.toFixed(3), fill: +best.fill.toFixed(3), frac: +best.frac.toFixed(3) };
+  if (!best || best.score < 0.8 || best.frac > 0.96) return null;
+  // geser sudut sedikit ke dalam supaya sisa latar/bayangan tipis di tepi tidak ikut
+  const cx = best.q.reduce((s, p) => s + p[0], 0) / 4, cy = best.q.reduce((s, p) => s + p[1], 0) / 4, k = 0.012;
+  return { quad: best.q.map(([x, y]) => [clamp((x + (cx - x) * k) / W, 0, 1), clamp((y + (cy - y) * k) / H, 0, 1)]), score: best.score, how: best.how };
+}
+function detectQuad(p) { const r = detectDoc(p); return r ? r.quad : null; }
 
 /* ---------- efek warna ---------- */
 let CURVE = null;
@@ -815,7 +967,7 @@ function renderSide() {
   if (S.mode === 'crop') P.innerHTML = cropPane(p);
   else if (S.mode === 'quad') P.innerHTML = quadPane();
   else if (S.tab === 'exp') P.innerHTML = expPane();
-  else if (!p) P.innerHTML = '<p class="note">Tambahkan foto dulu untuk mulai mengedit.</p>';
+  else if (!p) P.innerHTML = '<p class="note" style="margin:0 0 20px">Tambahkan foto dulu untuk mulai mengedit.</p>' + autoSec();
   else if (S.tab === 'adj') P.innerHTML = adjPane(p);
   else P.innerHTML = annPane(p);
   P.querySelectorAll('canvas[data-ft]').forEach((cv) => { const t = filterThumb(p, cv.dataset.ft); cv.width = t.width; cv.height = t.height; cv.getContext('2d').drawImage(t, 0, 0); });
@@ -829,7 +981,13 @@ function adjPane(p) {
     <button class="btn sm" data-act="tool" data-v="quad">${icon('quad')}Perspektif</button>
     <button class="btn sm" data-act="autoDoc">Rapikan otomatis</button>
     <button class="btn sm danger" data-act="resetPage">Reset halaman</button></div>
-  <p class="note">"Rapikan otomatis" = deteksi tepi kertas + luruskan + filter Scan, sekali klik.</p></div>`;
+  <p class="note">"Rapikan otomatis" = deteksi tepi kertas + luruskan + filter Scan, sekali klik.</p></div>
+  ${autoSec()}`;
+}
+function autoSec() {
+  const v = S.settings.auto;
+  return `<div class="sec"><h4>Saat foto ditambahkan</h4><div class="fld"><select data-k="set.auto">${[['scan', 'Potong dokumen + filter Scan'], ['crop', 'Potong dokumen saja (warna asli)'], ['off', 'Jangan ubah apa-apa']].map(([k, n]) => `<option value="${k}" ${v === k ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+  <p class="note" style="margin:0">App mencari lembar kertas di foto, membuang latarnya, lalu meluruskannya. Kalau hasilnya kurang pas, pakai Perspektif <kbd>P</kbd> untuk menggeser titik sudutnya.</p></div>`;
 }
 function annPane(p) {
   const selA = S.sel >= 0 ? p.ann[S.sel] : null, type = selA ? selA.t : DRAW.includes(S.tool) ? S.tool : null;
@@ -1364,15 +1522,28 @@ async function addFiles(files) {
   const list = [...files].filter((f) => f && (f.type || '').startsWith('image/'));
   if (!list.length) return;
   const s = snap(); let added = 0;
+  const auto = S.settings.auto; let found = 0;
+  if (auto !== 'off') $('stSave').textContent = 'Mendeteksi dokumen…';
   for (const f of list) {
-    try { const img = await loadImg(f); S.pages.push(newPage(img, f, f.name || 'gambar')); added++; }
+    try {
+      const img = await loadImg(f), pg = newPage(img, f, f.name || 'gambar');
+      if (auto !== 'off') {
+        await new Promise((r) => setTimeout(r, 0));
+        let r = null; try { r = detectDoc(pg); } catch (e) { r = null; }
+        if (r) { pg.quad = r.quad; found++; if (auto === 'scan') pg.filter = 'scan'; }
+      }
+      S.pages.push(pg); added++;
+    }
     catch (e) { toast(`${f.name || 'Gambar'} tidak bisa dibuka (${f.type || 'format tidak dikenal'})`); }
   }
   if (!added) return;
   pushHist(s);
-  if (s.pages.length === 0 && $('docName').value === 'dokumen' && list[0].name) $('docName').value = list[0].name.replace(/\.[^.]+$/, '');
+  if (s.pages.length === 0 && $('docName').value === 'dokumen' && list[0].name && !/^(img|image|dsc|pxl|photo|foto|screenshot|whatsapp|wa)[\s_-]?\d/i.test(list[0].name)) $('docName').value = list[0].name.replace(/\.[^.]+$/, '');
   S.cur = S.pages.length - 1; S.sel = -1; S.zoom = 'fit'; if (S.mode !== 'edit') modeCancel(true);
-  renderAll(); save(); if (added > 1) toast(`${added} foto ditambahkan`);
+  renderAll(); save();
+  if (auto === 'off') { if (added > 1) toast(`${added} foto ditambahkan`); }
+  else if (found) toast(`${added > 1 ? added + ' foto ditambahkan · ' : ''}${found === added ? (added > 1 ? 'semua' : 'Dokumen') : found + ' dari ' + added} terdeteksi & dipotong otomatis · kurang pas? tekan P untuk atur sudutnya`);
+  else toast(`${added > 1 ? added + ' foto ditambahkan · ' : ''}Tepi dokumen tidak terdeteksi, foto dipakai utuh`);
 }
 $('bAdd').onclick = $('bAdd2').onclick = () => $('fPhotos').click();
 $('fPhotos').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
@@ -1439,15 +1610,36 @@ async function buildPdf(onProg) {
 const safeName = () => ($('docName').value.trim() || 'dokumen').replace(/[\\/:*?"<>|]/g, '_');
 function saveBlob(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000); }
 let busy = false;
-async function downloadPdf() {
+/* Download PDF: tanya nama file dulu */
+function downloadPdf() {
   if (!S.pages.length || busy) return; if (S.editing >= 0) commitText(); if (S.mode !== 'edit') modeApply();
+  const d = new Date(), pad = (n) => String(n).padStart(2, '0');
+  const cur0 = $('docName').value.trim(), def = !cur0 || cur0 === 'dokumen' ? `Dokumen ${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${d.getFullYear()}` : cur0;
+  const st = S.settings, q = [['1400|0.75', 'Kecil · untuk WA / email'], ['2400|0.88', 'Standar'], ['0|0.95', 'Tinggi · resolusi asli']];
+  $('modalBox').innerHTML = `<h3 style="display:flex;align-items:center;gap:8px">${icon('dl')}Simpan sebagai PDF</h3>
+  <div class="fld"><label for="pdfName">Nama file</label><div style="display:flex;align-items:center;gap:6px"><input type="text" id="pdfName" value="${def.replace(/"/g, '&quot;')}" spellcheck="false" autocomplete="off" style="flex:1"><span style="color:var(--dim)">.pdf</span></div></div>
+  <div class="fld"><label for="pdfQual">Ukuran file</label><select id="pdfQual">${q.map(([v, n]) => `<option value="${v}" ${st.qual === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+  <p class="note" style="margin:0">${S.pages.length} halaman · kertas ${({ a4: 'A4', f4: 'F4', letter: 'Letter', foto: 'ukuran foto' })[st.paper]} · pengaturan lain ada di tab Ekspor</p>
+  <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px"><button class="btn" id="pdfNo">Batal</button><button class="btn primary" id="pdfOk">${icon('dl')}Download PDF</button></div>`;
+  $('modal').style.display = 'flex';
+  const inp = $('pdfName'); inp.focus(); inp.select();
+  const go = () => {
+    const nm = inp.value.trim().replace(/\.pdf$/i, '') || def;
+    $('docName').value = nm; S.settings.qual = $('pdfQual').value; save();
+    $('modal').style.display = 'none'; makePdf(nm);
+  };
+  $('pdfOk').onclick = go; $('pdfNo').onclick = () => { $('modal').style.display = 'none'; };
+  inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } };
+}
+async function makePdf(nm) {
   busy = true; const b = $('bPdf'); b.disabled = true;
   try {
     const blob = await buildPdf((i, n) => { b.innerHTML = `Membuat ${i}/${n}…`; });
-    saveBlob(blob, safeName() + '.pdf');
-    toast(`PDF tersimpan: ${S.pages.length} halaman · ${(blob.size / 1024 / 1024).toFixed(2)} MB`);
+    const file = (nm || 'dokumen').replace(/[\\/:*?"<>|]/g, '_') + '.pdf';
+    saveBlob(blob, file);
+    toast(`${file} tersimpan · ${S.pages.length} halaman · ${(blob.size / 1024 / 1024).toFixed(2)} MB`);
   } catch (e) { toast('Gagal membuat PDF: ' + e.message); }
-  busy = false; b.disabled = false; b.innerHTML = icon('dl') + 'Download PDF';
+  busy = false; b.disabled = false; b.innerHTML = icon('dl') + '<span class="lbl">Download PDF</span>'; renderSide();
 }
 async function exportImg(kind) {
   const p = cur(); if (!p) return; if (S.editing >= 0) commitText();
